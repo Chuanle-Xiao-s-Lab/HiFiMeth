@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Merge training samples, offsets and binary features without downsampling.
+"""Merge training samples, offsets and binary features with reproducible per-hash balancing.
+Input .pos.samples and .neg.samples must each be sorted by ascending hash.
 
 Binary inputs: Linux x86-64 C++ ABI, little endian.
 Outputs: the original select_chh_samples.cpp text formats.
 """
 import argparse
+import heapq
+import random
 import shutil
+from contextlib import ExitStack
+from itertools import groupby
+from operator import itemgetter
 import struct
 import sys
 from pathlib import Path
@@ -14,6 +20,9 @@ SAMPLE = struct.Struct("<iiQi4x")  # qid, qoff, hash, label, padding
 OFFSET = struct.Struct("<iiQii")  # read_id, read_size, offset, fn, rn
 FOOTER = struct.Struct("<QQ")     # num_reads, num_bases
 CHUNK_SIZE = 65536
+MAX_SAMPLE_CNT = 500  # mod_aux.hpp: kMaxSampleCnt
+INVALID_HASH = (1 << 64) - 1  # mod_aux.hpp: kInvalidHashValue
+RANDOM_SEED = 42
 
 
 def iter_records(stream, layout, count):
@@ -44,21 +53,68 @@ def merge_offsets(path, out, read_id_offset, base_offset):
     return num_reads, num_bases
 
 
-def merge_samples(path, out, read_id_offset, num_reads):
+def sample_count(path):
     size = path.stat().st_size
     if size % SAMPLE.size:
         raise ValueError(f"Invalid sample file size: {path}")
-    count = size // SAMPLE.size
-    with path.open("rb") as src:
-        for qid, qoff, _hash, label in iter_records(src, SAMPLE, count):
-            if not 0 <= qid < num_reads or qoff < 0:
-                raise ValueError(f"Invalid sample coordinates: {path}, read {qid}")
-            # Same encoding as QuerySampleInfo::dump_as_train_sample().
-            out.write(f"{qid + read_id_offset}\t{2 * qoff + int(label > 0)}\n")
-    return count
+    return size // SAMPLE.size
 
 
-def select_chh_samples(features_dir, samples_dir, output_prefix, names):
+def sample_stream(src, count, read_id_offset, num_reads, positive):
+    previous = -1
+    for qid, qoff, h, label in iter_records(src, SAMPLE, count):
+        if not 0 <= qid < num_reads or qoff < 0:
+            raise ValueError(f"Invalid sample coordinates: {src.name}, read {qid}")
+        if h < previous:
+            raise ValueError(f"Samples must be sorted by hash: {src.name}, {h} after {previous}")
+        previous = h
+        if h == INVALID_HASH:
+            continue
+        yield h, positive, qid + read_id_offset, 2 * qoff + int(label > 0)
+
+
+def merge_samples(inputs, out):
+    # Reset on every invocation, including repeated calls in one interpreter.
+    rng = random.Random(RANDOM_SEED)
+    selected = 0
+    by_hash = itemgetter(0)
+    with ExitStack() as stack:
+        streams = [
+            sample_stream(stack.enter_context(path.open("rb")), count, rid, nr, positive)
+            for path, count, rid, nr, positive in inputs if count
+        ]
+        merged = heapq.merge(*streams, key=by_hash)
+        for _, group in groupby(merged, key=by_hash):
+            # Reservoir sampling keeps at most MAX_SAMPLE_CNT records per class.
+            # A uniform subset of a uniform reservoir is also uniform.
+            buckets = ([], [])
+            counts = [0, 0]
+            for _, positive, qid, encoded in group:
+                bucket = buckets[positive]
+                counts[positive] += 1
+                if len(bucket) < MAX_SAMPLE_CNT:
+                    bucket.append((qid, encoded))
+                else:
+                    index = rng.randrange(counts[positive])
+                    if index < MAX_SAMPLE_CNT:
+                        bucket[index] = (qid, encoded)
+
+            take = min(counts[0], counts[1], MAX_SAMPLE_CNT)
+            if not take:
+                continue
+            for positive in (True, False):
+                bucket = buckets[positive]
+                if counts[positive] > take:
+                    rng.shuffle(bucket)
+                for i in range(take):
+                    qid, encoded = bucket[i]
+                    out.write(f"{qid}\t{encoded}\n")
+            selected += take
+    return selected
+
+
+def select_training_samples(features_dir, samples_dir, output_prefix, names):
+    sample_inputs = []
     features_dir = Path(features_dir)
     samples_dir = Path(samples_dir)
     features_path = Path(str(output_prefix) + ".features")
@@ -99,15 +155,19 @@ def select_chh_samples(features_dir, samples_dir, output_prefix, names):
             # Concatenate raw bytes in exactly the same order as offsets.
             with features.open("rb") as features_in:
                 shutil.copyfileobj(features_in, features_out, length=8 * 1024 * 1024)
-            pc = merge_samples(pos, samples_out, read_id_offset, nr)
-            nc = merge_samples(neg, samples_out, read_id_offset, nr)
+            pc, nc = sample_count(pos), sample_count(neg)
+            sample_inputs.append((pos, pc, read_id_offset, nr, True))
+            sample_inputs.append((neg, nc, read_id_offset, nr, False))
             print(f"{name}: reads={nr:,}, bases={nb:,}, "
                   f"positive={pc:,}, negative={nc:,}", file=sys.stderr)
             read_id_offset += nr
             base_offset += nb
             total_pos += pc
             total_neg += nc
+        selected = merge_samples(sample_inputs, samples_out)
 
+    print(f"Input samples: positive={total_pos:,}, negative={total_neg:,}", file=sys.stderr)
+    total_pos = total_neg = selected
     print(f"Total reads: {read_id_offset:,}\nTotal bases: {base_offset:,}\n"
           f"Positive samples: {total_pos:,}\nNegative samples: {total_neg:,}\n"
           f"Total samples: {total_pos + total_neg:,}", file=sys.stderr)
@@ -122,7 +182,7 @@ def main():
     args = parser.parse_args()
     names = [name.strip() for name in args.main_list.split(",") if name.strip()]
     try:
-        select_chh_samples(args.features_dir, args.samples_dir, args.output_prefix, names)
+        select_training_samples(args.features_dir, args.samples_dir, args.output_prefix, names)
     except (OSError, ValueError, struct.error) as exc:
         parser.exit(1, f"ERROR: {exc}\nDo not use incomplete output files.\n")
 
